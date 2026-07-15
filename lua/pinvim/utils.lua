@@ -1,10 +1,9 @@
 ---@brief [[
---- Small utilities for pi.nvim: logging, json, http client (via curl).
+--- Small utilities for pi.nvim: logging, json, paths.
+--- (HTTP/curl and uuid helpers were removed with the socket transport.)
 ---@brief ]]
 ---@module 'pinvim.utils'
 local M = {}
-
-local config = require("pinvim.config")
 
 M.level_num = { debug = 1, info = 2, warn = 3, error = 4 }
 
@@ -54,70 +53,36 @@ function M.json_decode(str)
   return res, nil
 end
 
---- Generate a random UUID v4.
+--- 4-byte big-endian uint32 encode (LuaJIT has no string.pack).
+---@param n number
 ---@return string
-function M.uuid()
-  local template = "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx"
-  local bytes = {}
-  for i = 1, 32 do
-    bytes[i] = math.random(0, 15)
-  end
-  local bi = 1
-  return (template:gsub("[xy]", function(c)
-    local v
-    if c == "x" then
-      v = bytes[bi]
-    else
-      v = bit.band(bit.bor(bytes[bi], 0x8), 0xb)
-    end
-    bi = bi + 1
-    return string.format("%x", v)
-  end))
+function M.be32_encode(n)
+  return string.char(
+    math.floor(n / 0x1000000) % 0x100,
+    math.floor(n / 0x10000) % 0x100,
+    math.floor(n / 0x100) % 0x100,
+    n % 0x100
+  )
 end
 
---- HTTP POST/GET using curl (async via vim.system).
---- @param method string  "GET"|"POST"
---- @param url string
---- @param opts {headers?:table, body?:string, timeout?:number, on_done?:fun(ok:boolean, body:string, status:number), sync?:boolean}
---- @return boolean ok, string body, number status  (only meaningful when sync)
-function M.http(method, url, opts)
-  opts = opts or {}
-  local args = { "-sS", "-X", method, "-m", tostring(opts.timeout or 5) }
-  -- write body to a temp file to avoid shell escaping issues
-  local body_file
-  if opts.body then
-    body_file = vim.fn.tempname()
-    local f = io.open(body_file, "w")
-    if f then
-      f:write(opts.body)
-      f:close()
-    end
-    vim.list_extend(args, { "--data-binary", "@" .. body_file })
+--- 4-byte big-endian uint32 decode (s must be exactly 4 bytes).
+---@param s string
+---@return number
+function M.be32_decode(s)
+  return s:byte(1) * 0x1000000
+    + s:byte(2) * 0x10000
+    + s:byte(3) * 0x100
+    + s:byte(4)
+end
+
+--- Resolve the socket directory (default ~/.pi/agent/nvim-bridge).
+---@return string
+function M.default_socket_dir()
+  local dir = os.getenv("PI_CODING_AGENT_DIR")
+  if dir == nil or dir == "" then
+    dir = vim.fn.expand("~/.pi/agent")
   end
-  if opts.headers then
-    for k, v in pairs(opts.headers) do
-      vim.list_extend(args, { "-H", k .. ": " .. v })
-    end
-  end
-  args[#args + 1] = url
-  if opts.sync then
-    local out = vim.system({ "curl", unpack(args) }, { text = true }):wait()
-    if body_file then pcall(os.remove, body_file) end
-    local code = out.code or 0
-    local ok = code == 0
-    -- curl exit code 0 means success; we don't get http status cheaply in sync path
-    return ok, out.stdout or "", ok and 200 or 0
-  end
-  vim.system({ "curl", unpack(args) }, { text = true }, function(out)
-    if body_file then pcall(os.remove, body_file) end
-    vim.schedule(function()
-      local ok = (out.code or 1) == 0
-      if opts.on_done then
-        opts.on_done(ok, out.stdout or "", ok and 200 or 0)
-      end
-    end)
-  end)
-  return true, "", 200
+  return dir .. "/nvim-bridge"
 end
 
 --- Make a relative path from cwd when possible (nicer for prompt text).
@@ -127,8 +92,12 @@ function M.display_path(path)
   local cwd = vim.fn.getcwd()
   if path and path:sub(1, #cwd) == cwd then
     local rel = path:sub(#cwd + 1)
-    if rel:sub(1, 1) == "/" then rel = rel:sub(2) end
-    if rel == "" then rel = "./" end
+    if rel:sub(1, 1) == "/" then
+      rel = rel:sub(2)
+    end
+    if rel == "" then
+      rel = "./"
+    end
     return rel
   end
   return path or ""

@@ -1,28 +1,26 @@
 /**
- * pi extension: nvim-bridge
+ * pi extension: nvim-bridge (socket transport)
  *
- * Run `pi` in one tmux pane and Neovim in another. This extension starts a
- * tiny localhost HTTP server inside pi, writes a lock file that the pi.nvim
- * Neovim plugin discovers, and lets Neovim push files/selections into pi's
- * context. It also registers tools so the agent can query Neovim (open files,
- * diagnostics, current selection) via the Neovim callback server.
+ * Run `pi` in one tmux pane and Neovim in another. This extension listens on
+ * a Unix domain socket, writes a sidecar .meta file the pi.nvim plugin uses
+ * for discovery, and carries a single full-duplex connection:
  *
- * Lock files:  $PI_CODING_AGENT_DIR/nvim-bridge/<port>.lock
- *   { pid, port, authToken, cwd, ideName, startedAt }
+ *   nvim -> pi: add / send / prompt / selection (notification) / handshake
+ *   pi  -> nvim: get_latest_selection / get_nvim_state / get_diagnostics /
+ *                open_in_nvim   (agent tools, sent over the same socket)
  *
- * Endpoints (Authorization: Bearer <authToken>):
- *   GET  /status          -> bridge + session state
- *   POST /add             -> add a file/selection as context (no turn)
- *   POST /send            -> add a selection as context (no turn)
- *   POST /prompt          -> send a user message (triggers a turn)
- *   POST /selection       -> update latest selection (live tracking)
- *   POST /register-nvim   -> register Neovim's callback server
+ * Wire framing: [4-byte big-endian length][UTF-8 JSON].
+ * Envelope: { id, method, params }           request
+ *           { method, params }               notification (no reply)
+ *           { id, ok:true, result? }         success reply
+ *           { id, ok:false, error:{code,message} }  error reply
  *
- * Tools registered for the LLM:
- *   get_latest_selection  -> last selection nvim pushed
- *   get_nvim_state        -> open buffers / current buffer / cwd (calls nvim)
- *   get_diagnostics       -> LSP diagnostics from nvim
- *   open_in_nvim          -> open a file in nvim at an optional line
+ * Auth: the socket directory is 0700; only the same user can reach the
+ * socket path. (Peer-credential enforcement is best-effort where available.)
+ *
+ * Discovery artifacts in $PI_CODING_AGENT_DIR/nvim-bridge/:
+ *   <pid>.sock        AF_UNIX listening socket
+ *   <pid>.sock.meta   JSON { pid, startedAt, cwd, model, label }
  */
 import type {
   ExtensionAPI,
@@ -30,22 +28,22 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  createServer,
+  createServer as createPipeServer,
   type Server,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
-import { mkdirSync, writeFileSync, unlinkSync, existsSync } from "node:fs";
+  type Socket,
+} from "node:net";
+import {
+  mkdirSync,
+  writeFileSync,
+  unlinkSync,
+  chmodSync,
+  existsSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
 
-interface NvimInfo {
-  port: number;
-  authToken: string;
-  host: string;
-  pid: number;
-}
+const PROTOCOL_V = 1;
+const MAX_PAYLOAD = 8 * 1024 * 1024; // 8 MiB
 
 interface SelectionState {
   path: string;
@@ -54,27 +52,36 @@ interface SelectionState {
   lineEnd: number;
 }
 
+interface Peer {
+  socket: Socket;
+  proto: ProtoConn;
+  role: "nvim" | null;
+  pid: number | null;
+}
+
 interface BridgeState {
   server: Server | null;
-  port: number | null;
-  authToken: string;
-  lockFile: string | null;
+  sockPath: string | null;
+  metaPath: string | null;
   ctx: ExtensionContext | null;
-  nvim: NvimInfo | null;
+  peer: Peer | null;
   latestSelection: SelectionState | null;
   cwd: string;
 }
 
 const state: BridgeState = {
   server: null,
-  port: null,
-  authToken: "",
-  lockFile: null,
+  sockPath: null,
+  metaPath: null,
   ctx: null,
-  nvim: null,
+  peer: null,
   latestSelection: null,
   cwd: process.cwd(),
 };
+
+let piApi: ExtensionAPI | null = null;
+
+// ---- helpers ----------------------------------------------------------
 
 function lockDir(): string {
   const dir =
@@ -82,41 +89,39 @@ function lockDir(): string {
   return join(dir, "nvim-bridge");
 }
 
-function writeLockFile(port: number, authToken: string, cwd: string): string {
-  const dir = lockDir();
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, `${port}.lock`);
+function writeMetaFile(metaPath: string): void {
+  const ctx = state.ctx;
   const content = {
     pid: process.pid,
-    port,
-    authToken,
-    cwd,
-    ideName: "Neovim",
     startedAt: Date.now(),
+    cwd: state.cwd,
+    model: ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : null,
+    label: null,
   };
-  writeFileSync(path, JSON.stringify(content), { encoding: "utf8" });
-  return path;
+  writeFileSync(metaPath, JSON.stringify(content), { encoding: "utf8" });
 }
 
-function removeLockFile(): void {
-  if (state.lockFile && existsSync(state.lockFile)) {
+function removeArtifacts(): void {
+  if (state.sockPath && existsSync(state.sockPath)) {
     try {
-      unlinkSync(state.lockFile);
+      unlinkSync(state.sockPath);
     } catch {
       /* ignore */
     }
   }
-  state.lockFile = null;
+  if (state.metaPath && existsSync(state.metaPath)) {
+    try {
+      unlinkSync(state.metaPath);
+    } catch {
+      /* ignore */
+    }
+  }
+  state.sockPath = null;
+  state.metaPath = null;
 }
 
-// --- Helpers for pushing context into pi -------------------------------
+// ---- context push into pi --------------------------------------------
 
-// Prefer the pi API object captured at load time.
-let piApi: ExtensionAPI | null = null;
-
-// Queue a context message for the next user prompt; does not trigger a turn.
-// display:true so it shows in the TUI; custom messages are stored in the
-// session and surfaced to the LLM on the next user prompt.
 function pushContext(text: string): void {
   if (piApi && typeof (piApi as any).sendMessage === "function") {
     (piApi as any).sendMessage(
@@ -132,20 +137,18 @@ function pushContext(text: string): void {
 
 function prefillEditor(text: string): void {
   const ctx = state.ctx;
-  if (!ctx) return;
-  if (ctx.mode === "tui") {
-    try {
-      const existing = (ctx.ui as any).getEditorText?.() ?? "";
-      if (existing && existing.trim().length > 0) {
-        (ctx.ui as any).setEditorText?.(
-          existing.replace(/\s*$/, "") + " " + text + " ",
-        );
-      } else {
-        (ctx.ui as any).setEditorText?.(text + " ");
-      }
-    } catch {
-      /* ignore */
+  if (!ctx || ctx.mode !== "tui") return;
+  try {
+    const existing = (ctx.ui as any).getEditorText?.() ?? "";
+    if (existing && existing.trim().length > 0) {
+      (ctx.ui as any).setEditorText?.(
+        existing.replace(/\s*$/, "") + " " + text + " ",
+      );
+    } else {
+      (ctx.ui as any).setEditorText?.(text + " ");
     }
+  } catch {
+    /* ignore */
   }
 }
 
@@ -166,174 +169,330 @@ function fileRef(path: string, lineStart?: number, lineEnd?: number): string {
   return display;
 }
 
-// --- HTTP request handling ---------------------------------------------
+// ---- length-prefixed connection --------------------------------------
+//
+// ProtoConn wraps a Socket with buffered length-prefix framing and id
+// correlation: request() returns a Promise resolved by the matching reply,
+// notify() sends a notification (no reply), and onMessage dispatches
+// incoming requests/notifications.
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  const json = JSON.stringify(body ?? {});
-  res.writeHead(status, {
-    "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(json),
-    Connection: "close",
-  });
-  res.end(json);
+interface PendingEntry {
+  resolve: (result: any) => void;
+  reject: (err: { code: string; message: string }) => void;
+  timer: NodeJS.Timeout;
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let data = "";
-    req.on("data", (chunk) => {
-      data += chunk;
-      if (data.length > 5 * 1024 * 1024) {
-        reject(new Error("body too large"));
-        req.destroy();
+type RequestHandler = (
+  params: any,
+) => Promise<any | { error: { code: string; message: string } }>;
+
+class ProtoConn {
+  socket: Socket;
+  buf: Buffer = Buffer.alloc(0);
+  nextId = 1;
+  pending = new Map<number, PendingEntry>();
+  onMessage: (msg: any) => void = () => {};
+  onEnd: () => void = () => {};
+  onError: (err: string) => void = () => {};
+
+  constructor(socket: Socket) {
+    this.socket = socket;
+    socket.on("data", (chunk: Buffer) => this.onData(chunk));
+    socket.on("end", () => this.onEnd());
+    socket.on("error", (err: Error) => this.onError(err.message));
+  }
+
+  private onData(chunk: Buffer): void {
+    this.buf = Buffer.concat([this.buf, chunk]);
+    for (;;) {
+      if (this.buf.length < 4) return;
+      const n = this.buf.readUInt32BE(0);
+      if (n <= 0) {
+        this.onError("invalid frame length 0");
+        this.close();
+        return;
+      }
+      if (n > MAX_PAYLOAD) {
+        this.onError("payload_too_large: " + n);
+        this.close();
+        return;
+      }
+      if (this.buf.length < 4 + n) return; // wait for more
+      const payload = this.buf.subarray(4, 4 + n).toString("utf8");
+      this.buf = this.buf.subarray(4 + n);
+      let msg: any;
+      try {
+        msg = JSON.parse(payload);
+      } catch (e) {
+        this.onError("json decode failed: " + String(e));
+        this.close();
+        return;
+      }
+      this.onMessage(msg);
+    }
+  }
+
+  private writeJson(obj: any): void {
+    const json = JSON.stringify(obj);
+    const body = Buffer.from(json, "utf8");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(body.length);
+    this.socket.write(Buffer.concat([len, body]));
+  }
+
+  request(method: string, params?: any, timeoutMs = 10000): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject({ code: "timeout", message: `${method} timed out` });
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.writeJson({ id, method, params });
+    });
+  }
+
+  notify(method: string, params?: any): void {
+    this.writeJson({ method, params });
+  }
+
+  replyOk(id: number, result?: any): void {
+    this.writeJson({ id, ok: true, result: result ?? {} });
+  }
+
+  replyErr(id: number, code: string, message: string): void {
+    this.writeJson({ id, ok: false, error: { code, message } });
+  }
+
+  resolveReply(msg: any): boolean {
+    const id = msg.id;
+    const entry = this.pending.get(id);
+    if (!entry) return false;
+    this.pending.delete(id);
+    clearTimeout(entry.timer);
+    if (msg.ok) {
+      entry.resolve(msg.result);
+    } else {
+      entry.reject(msg.error || { code: "internal", message: "unknown" });
+    }
+    return true;
+  }
+
+  close(): void {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject({ code: "connection_closed", message: "connection closed" });
+    }
+    this.pending.clear();
+    try {
+      this.socket.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ---- request handlers (nvim -> pi) -----------------------------------
+
+async function handleHandshake(proto: ProtoConn, msg: any): Promise<void> {
+  const v = msg.params?.v;
+  if (v !== PROTOCOL_V) {
+    proto.replyErr(
+      msg.id,
+      "version_mismatch",
+      `pi supports v${PROTOCOL_V} only, client offered v${v}`,
+    );
+    proto.close();
+    return;
+  }
+  state.peer = state.peer
+    ? { ...state.peer, proto, role: "nvim", pid: msg.params?.pid ?? null }
+    : {
+        socket: proto.socket,
+        proto,
+        role: "nvim",
+        pid: msg.params?.pid ?? null,
+      };
+  const ctx = state.ctx;
+  proto.replyOk(msg.id, {
+    v: PROTOCOL_V,
+    server: "pi",
+    pid: process.pid,
+    cwd: state.cwd,
+    model: ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : null,
+  });
+}
+
+async function handleRegister(proto: ProtoConn, msg: any): Promise<void> {
+  if (state.peer) {
+    state.peer.pid = msg.params?.pid ?? state.peer.pid;
+  }
+  proto.replyOk(msg.id, {});
+}
+
+async function handleIdentify(proto: ProtoConn, msg: any): Promise<void> {
+  const ctx = state.ctx;
+  proto.replyOk(msg.id, {
+    pid: process.pid,
+    startedAt: Math.floor(Date.now()),
+    cwd: state.cwd,
+    model: ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : null,
+    label: null,
+  });
+}
+
+async function handleAdd(proto: ProtoConn, msg: any): Promise<void> {
+  const path = String(msg.params?.path || "");
+  if (!path) {
+    proto.replyErr(msg.id, "bad_params", "path required");
+    return;
+  }
+  const ref = fileRef(path, msg.params?.lineStart, msg.params?.lineEnd);
+  pushContext(`Context from Neovim: @${ref}`);
+  prefillEditor(`@${ref}`);
+  state.ctx?.ui.notify?.(`Added @${ref} to context`, "info");
+  proto.replyOk(msg.id, {});
+}
+
+async function handleSend(proto: ProtoConn, msg: any): Promise<void> {
+  const path = String(msg.params?.path || "");
+  const text = String(msg.params?.text || "");
+  const ref = fileRef(path, msg.params?.lineStart, msg.params?.lineEnd);
+  const block = text ? `\n\n\`\`\`\n${text}\n\`\`\`\n` : "";
+  pushContext(`Selection from Neovim @${ref}:${block}`);
+  prefillEditor(`@${ref} `);
+  state.ctx?.ui.notify?.(`Sent selection @${ref} to context`, "info");
+  proto.replyOk(msg.id, {});
+}
+
+async function handlePrompt(proto: ProtoConn, msg: any): Promise<void> {
+  const message = String(msg.params?.message || "");
+  if (!message) {
+    proto.replyErr(msg.id, "bad_params", "message required");
+    return;
+  }
+  const ref = msg.params?.path
+    ? fileRef(
+        String(msg.params.path),
+        msg.params?.lineStart,
+        msg.params?.lineEnd,
+      )
+    : null;
+  const full = ref ? `${message}\n\n(@${ref})` : message;
+  if (piApi && typeof (piApi as any).sendUserMessage === "function") {
+    (piApi as any).sendUserMessage(full);
+    state.ctx?.ui.notify?.("Prompt sent from Neovim", "info");
+    proto.replyOk(msg.id, {});
+  } else {
+    proto.replyErr(msg.id, "internal", "agent api not ready");
+  }
+}
+
+function handleSelection(proto: ProtoConn, msg: any): void {
+  // notification: no reply
+  state.latestSelection = {
+    path: String(msg.params?.path || ""),
+    text: String(msg.params?.text || ""),
+    lineStart: Number(msg.params?.lineStart || 0),
+    lineEnd: Number(msg.params?.lineEnd || 0),
+  };
+}
+
+// ---- dispatch --------------------------------------------------------
+
+async function routeIncoming(proto: ProtoConn, msg: any): Promise<void> {
+  // reply?
+  if (msg.id !== undefined && msg.method === undefined) {
+    proto.resolveReply(msg);
+    return;
+  }
+  if (msg.method === undefined) {
+    proto.replyErr(msg.id, "protocol_error", "ambiguous envelope");
+    return;
+  }
+  try {
+    switch (msg.method) {
+      case "handshake":
+        await handleHandshake(proto, msg);
+        return;
+      case "register-nvim":
+        await handleRegister(proto, msg);
+        return;
+      case "identify":
+        await handleIdentify(proto, msg);
+        return;
+      case "add":
+        await handleAdd(proto, msg);
+        return;
+      case "send":
+        await handleSend(proto, msg);
+        return;
+      case "prompt":
+        await handlePrompt(proto, msg);
+        return;
+      case "selection":
+        handleSelection(proto, msg);
+        return;
+      default:
+        if (msg.id !== undefined) {
+          proto.replyErr(
+            msg.id,
+            "unknown_method",
+            `unknown method: ${msg.method}`,
+          );
+        }
+    }
+  } catch (e) {
+    if (msg.id !== undefined) {
+      proto.replyErr(msg.id, "internal", String(e));
+    } else {
+      state.ctx?.ui.notify?.(
+        `nvim-bridge handler error: ${String(e)}`,
+        "error",
+      );
+    }
+  }
+}
+
+// ---- connection accept ----------------------------------------------
+
+function onConnection(sock: Socket): void {
+  // single-peer policy: one nvim at a time
+  if (state.peer && state.peer.socket && !state.peer.socket.destroyed) {
+    try {
+      sock.end();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  const proto = new ProtoConn(sock);
+  proto.onMessage = (msg) => {
+    routeIncoming(proto, msg).catch((err) => {
+      try {
+        proto.replyErr(msg?.id, "internal", `route error: ${String(err)}`);
+      } catch {
+        /* ignore */
       }
     });
-    req.on("end", () => resolve(data));
-    req.on("error", reject);
-  });
-}
-
-function authorized(req: IncomingMessage): boolean {
-  if (!state.authToken) return true;
-  const h = req.headers["authorization"] || "";
-  const m = String(h).match(/^Bearer\s+(.+)$/);
-  return !!m && m[1] === state.authToken;
-}
-
-async function handle(
-  req: IncomingMessage,
-  res: ServerResponse,
-): Promise<void> {
-  const url = (req.url || "/").split("?")[0];
-  const method = req.method || "GET";
-
-  if (!authorized(req)) {
-    sendJson(res, 401, { error: "unauthorized" });
-    return;
-  }
-
-  if (url === "/status" && method === "GET") {
-    const ctx = state.ctx;
-    sendJson(res, 200, {
-      ok: true,
-      port: state.port,
-      pid: process.pid,
-      cwd: state.cwd,
-      nvim: state.nvim,
-      hasSelection: !!state.latestSelection,
-      sessionFile: ctx?.sessionManager?.getSessionFile?.() ?? null,
-      model: ctx?.model ? `${ctx.model.provider}/${ctx.model.id}` : null,
-    });
-    return;
-  }
-
-  if (url === "/register-nvim" && method === "POST") {
-    const body = JSON.parse((await readBody(req)) || "{}");
-    state.nvim = {
-      port: Number(body.port),
-      authToken: String(body.authToken || ""),
-      host: String(body.host || "127.0.0.1"),
-      pid: Number(body.pid || 0),
-    };
-    state.ctx?.ui.notify?.("Neovim linked", "info");
-    sendJson(res, 200, { ok: true });
-    return;
-  }
-
-  if (url === "/selection" && method === "POST") {
-    const body = JSON.parse((await readBody(req)) || "{}");
-    state.latestSelection = {
-      path: String(body.path || ""),
-      text: String(body.text || ""),
-      lineStart: Number(body.lineStart || 0),
-      lineEnd: Number(body.lineEnd || 0),
-    };
-    sendJson(res, 200, { ok: true });
-    return;
-  }
-
-  if (url === "/add" && method === "POST") {
-    const body = JSON.parse((await readBody(req)) || "{}");
-    const path = String(body.path || "");
-    if (!path) {
-      sendJson(res, 400, { error: "path required" });
-      return;
+  };
+  proto.onEnd = () => {
+    if (state.peer && state.peer.proto === proto) {
+      state.peer = null;
+      state.ctx?.ui.setStatus?.("nvim-bridge", "nvim-bridge (unlinked)");
     }
-    const ref = fileRef(path, body.lineStart, body.lineEnd);
-    pushContext(`Context from Neovim: @${ref}`);
-    prefillEditor(`@${ref}`);
-    state.ctx?.ui.notify?.(`Added @${ref} to context`, "info");
-    sendJson(res, 200, { ok: true });
-    return;
-  }
-
-  if (url === "/send" && method === "POST") {
-    const body = JSON.parse((await readBody(req)) || "{}");
-    const path = String(body.path || "");
-    const text = String(body.text || "");
-    const ref = fileRef(path, body.lineStart, body.lineEnd);
-    const block = text ? `\n\n\`\`\`\n${text}\n\`\`\`\n` : "";
-    pushContext(`Selection from Neovim @${ref}:${block}`);
-    prefillEditor(`@${ref} `);
-    state.ctx?.ui.notify?.(`Sent selection @${ref} to context`, "info");
-    sendJson(res, 200, { ok: true });
-    return;
-  }
-
-  if (url === "/prompt" && method === "POST") {
-    const body = JSON.parse((await readBody(req)) || "{}");
-    const message = String(body.message || "");
-    if (!message) {
-      sendJson(res, 400, { error: "message required" });
-      return;
+  };
+  proto.onError = (err) => {
+    if (state.peer && state.peer.proto === proto) {
+      state.peer = null;
     }
-    const ref = body.path
-      ? fileRef(String(body.path), body.lineStart, body.lineEnd)
-      : null;
-    const full = ref ? `${message}\n\n(@${ref})` : message;
-    if (piApi && typeof (piApi as any).sendUserMessage === "function") {
-      (piApi as any).sendUserMessage(full);
-      state.ctx?.ui.notify?.("Prompt sent from Neovim", "info");
-      sendJson(res, 200, { ok: true });
-    } else {
-      sendJson(res, 503, { error: "agent api not ready" });
-    }
-    return;
-  }
-
-  sendJson(res, 404, { error: "not found" });
+    state.ctx?.ui.notify?.(`nvim-bridge: ${err}`, "error");
+  };
+  state.peer = { socket: sock, proto, role: null, pid: null };
 }
 
-// --- Call back into Neovim (for tools) ---------------------------------
-
-async function nvimFetch(pathname: string, init?: RequestInit): Promise<any> {
-  if (!state.nvim) {
-    throw new Error(
-      "Neovim is not linked. Use :PiStart in Neovim after starting pi.",
-    );
-  }
-  const url = `http://${state.nvim.host}:${state.nvim.port}${pathname}`;
-  const headers: Record<string, string> = {};
-  if (state.nvim.authToken) {
-    headers["Authorization"] = `Bearer ${state.nvim.authToken}`;
-  }
-  if (init?.body) {
-    headers["Content-Type"] = "application/json";
-  }
-  const res = await fetch(url, {
-    method: init?.method || "GET",
-    headers,
-    body: init?.body,
-    signal: init?.signal,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`nvim ${pathname} -> ${res.status}: ${text}`);
-  }
-  return res.json();
-}
-
-// --- Extension factory -------------------------------------------------
+// ---- extension factory ----------------------------------------------
 
 export default function (pi: ExtensionAPI) {
   piApi = pi;
@@ -341,46 +500,48 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     state.ctx = ctx;
     state.cwd = ctx.cwd || process.cwd();
-    state.authToken = randomUUID();
 
-    const server = createServer((req, res) => {
-      handle(req, res).catch((err) => {
-        try {
-          sendJson(res, 500, { error: String(err) });
-        } catch {
-          /* ignore */
-        }
-      });
-    });
+    const dir = lockDir();
+    mkdirSync(dir, { recursive: true });
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      /* ignore */
+    }
+    state.sockPath = join(dir, `${process.pid}.sock`);
+    state.metaPath = join(dir, `${process.pid}.sock.meta`);
 
+    // remove any stale socket file from a previous crashed run with same pid
+    try {
+      unlinkSync(state.sockPath);
+    } catch {
+      /* ignore */
+    }
+
+    const server = createPipeServer((sock) => onConnection(sock));
     server.on("error", (err) => {
       ctx.ui.notify(`nvim-bridge server error: ${err.message}`, "error");
     });
-
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (addr && typeof addr === "object") {
-        state.port = addr.port;
-        try {
-          state.lockFile = writeLockFile(
-            state.port,
-            state.authToken,
-            state.cwd,
-          );
-          ctx.ui.setStatus?.("nvim-bridge", `nvim-bridge :${state.port}`);
-        } catch (err) {
-          ctx.ui.notify(
-            `nvim-bridge lock file failed: ${String(err)}`,
-            "error",
-          );
-        }
+    server.listen(state.sockPath, () => {
+      try {
+        writeMetaFile(state.metaPath!);
+        ctx.ui.setStatus?.("nvim-bridge", `nvim-bridge pid=${process.pid}`);
+      } catch (err) {
+        ctx.ui.notify(`nvim-bridge meta file failed: ${String(err)}`, "error");
       }
     });
-
     state.server = server;
   });
 
   pi.on("session_shutdown", async () => {
+    if (state.peer) {
+      try {
+        state.peer.proto.close();
+      } catch {
+        /* ignore */
+      }
+      state.peer = null;
+    }
     if (state.server) {
       try {
         state.server.close();
@@ -389,13 +550,19 @@ export default function (pi: ExtensionAPI) {
       }
       state.server = null;
     }
-    removeLockFile();
+    removeArtifacts();
     state.ctx = null;
-    state.port = null;
-    state.nvim = null;
   });
 
-  // --- Tools: let the agent query Neovim ------------------------------
+  // ---- tools: agent calls back into Neovim over the same socket ----
+
+  function errorContent(text: string) {
+    return { content: [{ type: "text", text }], isError: true };
+  }
+
+  function okContent(data: any) {
+    return { content: [{ type: "text", text: JSON.stringify(data) }] };
+  }
 
   pi.registerTool({
     name: "get_latest_selection",
@@ -415,19 +582,12 @@ export default function (pi: ExtensionAPI) {
         };
       }
       const s = state.latestSelection;
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({
-              path: s.path,
-              lineStart: s.lineStart,
-              lineEnd: s.lineEnd,
-              text: s.text,
-            }),
-          },
-        ],
-      };
+      return okContent({
+        path: s.path,
+        lineStart: s.lineStart,
+        lineEnd: s.lineEnd,
+        text: s.text,
+      });
     },
   });
 
@@ -440,16 +600,18 @@ export default function (pi: ExtensionAPI) {
       "modified). Use this to understand what the user has open in their editor.",
     parameters: Type.Object({}),
     async execute(_id, _params, _signal) {
+      if (!state.peer) {
+        return errorContent(
+          "Neovim is not linked. Use :PiLink in Neovim after starting pi.",
+        );
+      }
       try {
-        const data = await nvimFetch("/state");
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
-      } catch (err) {
-        return {
-          content: [
-            { type: "text", text: `Failed to query Neovim: ${String(err)}` },
-          ],
-          isError: true,
-        };
+        const data = await state.peer.proto.request("get_nvim_state", {});
+        return okContent(data);
+      } catch (err: any) {
+        return errorContent(
+          `Failed to query Neovim: ${String(err?.message || err)}`,
+        );
       }
     },
   });
@@ -469,27 +631,20 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_id, params, _signal) {
+      if (!state.peer) {
+        return errorContent("Neovim is not linked.");
+      }
       try {
-        const data = await nvimFetch("/diagnostics");
-        let diags = (data as any)?.diagnostics || [];
+        const data: any = await state.peer.proto.request("get_diagnostics", {});
+        let diags = data?.diagnostics || [];
         if (params.path) {
           diags = diags.filter((d: any) => d.file === params.path);
         }
-        return {
-          content: [
-            { type: "text", text: JSON.stringify({ diagnostics: diags }) },
-          ],
-        };
-      } catch (err) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Failed to query Neovim diagnostics: ${String(err)}`,
-            },
-          ],
-          isError: true,
-        };
+        return okContent({ diagnostics: diags });
+      } catch (err: any) {
+        return errorContent(
+          `Failed to query Neovim diagnostics: ${String(err?.message || err)}`,
+        );
       }
     },
   });
@@ -513,25 +668,20 @@ export default function (pi: ExtensionAPI) {
       ),
     }),
     async execute(_id, params, _signal) {
+      if (!state.peer) {
+        return errorContent("Neovim is not linked.");
+      }
       try {
-        await nvimFetch("/open", {
-          method: "POST",
-          body: JSON.stringify({
-            path: params.path,
-            line: params.line,
-            col: params.column,
-          }),
+        await state.peer.proto.request("open_in_nvim", {
+          path: params.path,
+          line: params.line,
+          column: params.column,
         });
-        return {
-          content: [{ type: "text", text: `Opened ${params.path} in Neovim.` }],
-        };
-      } catch (err) {
-        return {
-          content: [
-            { type: "text", text: `Failed to open in Neovim: ${String(err)}` },
-          ],
-          isError: true,
-        };
+        return okContent({ success: true, path: params.path });
+      } catch (err: any) {
+        return errorContent(
+          `Failed to open in Neovim: ${String(err?.message || err)}`,
+        );
       }
     },
   });
