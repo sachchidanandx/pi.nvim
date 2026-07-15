@@ -28,9 +28,12 @@ workflow you already love.
    (`:PiLink`) to list all running pi sessions and pick one. nvim connects to
    that socket and runs a short handshake; the single connection then carries
    traffic in **both** directions.
-3. You press `<leader>ab` in Neovim → the current buffer is pushed into pi's
-   context. Press `<leader>as` in visual mode → the selection is pushed. Then
-   type your question in pi.
+3. You compose a prompt in the **prompt scratch pad** (`<leader>.`, a floating
+   markdown buffer). `<leader>ab` inserts the current buffer as an `@ref`;
+   `<leader>as` (visual mode) inserts the selection as a fenced code block.
+   Press **`x`** in the pad to send the whole buffer to pi as a prompt
+   (triggers a turn) and clear it; press **`q`** to hide the pad without
+   losing its contents.
 
 This mirrors claudecode.nvim's "external terminal" workflow but uses a single
 lightweight socket instead of two HTTP servers + lock files + bearer tokens.
@@ -78,10 +81,11 @@ return {
   keys = {
     { "<leader>a", "", desc = "+ai", mode = { "n", "v" } },
     { "<leader>al", "<cmd>PiLink<cr>", desc = "Link to a pi session" },
+    { "<leader>.",  "<cmd>PiScratch<cr>", desc = "pi prompt pad" },
     { "<leader>ac", "<cmd>PiStatus<cr>", desc = "pi Status" },
-    { "<leader>ab", "<cmd>PiAdd %<cr>", desc = "Add current buffer to pi" },
-    { "<leader>as", "<cmd>PiSend<cr>", mode = "v", desc = "Send selection to pi" },
-    { "<leader>ap", "<cmd>PiPrompt<cr>", mode = "v", desc = "Prompt pi with selection" },
+    { "<leader>ab", "<cmd>PiAdd %<cr>", desc = "Add current buffer to prompt pad" },
+    { "<leader>as", "<cmd>PiSend<cr>", mode = "v", desc = "Send selection to prompt pad" },
+    { "<leader>ap", "<cmd>PiPrompt<cr>", mode = "v", desc = "Prompt pi with selection (immediate)" },
   },
 }
 ```
@@ -91,19 +95,22 @@ return {
 1. Start `pi` in a tmux pane (any project).
 2. Open Neovim in another pane.
 3. Press **`<leader>al`** and pick the pi session to link to.
-4. `<leader>ab` adds the current buffer to pi; `<leader>as` sends a selection.
+4. `<leader>ab` inserts the current buffer into the prompt pad; `<leader>as`
+   inserts a selection. Open the pad with **`<leader>.`**, then press **`x`**
+   to fire the prompt to pi.
 5. Switch to pi and type your question — the context is already there.
 
 ## Commands
 
-| Command        | Description                                                    |
-| -------------- | -------------------------------------------------------------- |
-| `PiLink`       | Pick a running pi session and link to it (the entry point)     |
-| `PiStop`       | Unlink from pi                                                 |
-| `PiStatus`     | Show link status                                               |
-| `PiAdd [file]` | Add a file/buffer to pi's context (no turn)                    |
-| `PiSend`       | (Visual) Send selection to pi. Optional arg `context`/`prompt` |
-| `PiPrompt`     | Send a message to pi that triggers a turn                      |
+| Command          | Description                                                              |
+| ---------------- | ------------------------------------------------------------------------ |
+| `PiLink`         | Pick a running pi session and link to it (the entry point)               |
+| `PiScratch`      | Open / focus the prompt scratch pad                                      |
+| `PiStop`         | Unlink from pi                                                           |
+| `PiStatus`       | Show link status                                                         |
+| `PiAdd [file]`   | Insert a file/buffer `@ref` into the prompt scratch pad                  |
+| `PiSend`         | (Visual) Insert the selection into the pad. Arg `prompt` fires a turn now |
+| `PiPrompt`       | Send a message directly to pi (triggers a turn; bypasses the pad)        |
 
 ## Configuration
 
@@ -160,6 +167,7 @@ pi.nvim/
 │   ├── socket.lua      # vim.uv pipe: length-prefixed framing
 │   ├── protocol.lua    # envelope encode/decode, id correlation, timeouts
 │   ├── bridge.lua      # persistent connection + both-direction dispatch
+│   ├── scratchpad.lua  # the floating prompt composer (x sends, q hides)
 │   ├── selection.lua   # visual selection extraction
 │   └── utils.lua       # logging, json, paths, big-endian framing helpers
 ├── plugin/pinvim.lua   # lazy-load guard

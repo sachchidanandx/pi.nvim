@@ -2,10 +2,16 @@
 --- pi.nvim — Neovim integration for the pi coding agent (socket transport).
 ---
 --- Run pi in one tmux pane and Neovim in another. This plugin links them over
---- a Unix domain socket: push files, buffers, and visual selections from
---- Neovim straight into pi's context without leaving Neovim or using pi's
---- fuzzy finder. Use <leader>al (PiLink) to pick which running pi session to
---- link to.
+--- a Unix domain socket. The default flow composes prompts in a floating
+--- "prompt scratch pad" (<leader>.): <leader>ab/<leader>as insert file-refs
+--- and selections into the pad, and `x` in the pad sends the whole buffer to
+--- the linked pi session as a prompt (triggers a turn) and clears it; `q`
+--- hides the pad without losing its contents. Use <leader>al (PiLink) to pick
+--- which running pi session to link to.
+---
+--- Escape hatches that bypass the pad and fire a turn immediately:
+---   :PiSend prompt   sends the visual selection as a prompt
+---   :PiPrompt <msg>  sends an arbitrary message as a prompt
 ---@brief ]]
 ---@module 'pinvim'
 local M = {}
@@ -15,6 +21,7 @@ local utils = require("pinvim.utils")
 local sessions = require("pinvim.sessions")
 local bridge = require("pinvim.bridge")
 local selection = require("pinvim.selection")
+local scratchpad = require("pinvim.scratchpad")
 
 ---@type PiNvimConfig
 M.cfg = nil
@@ -53,8 +60,12 @@ local function with_link(fn)
 end
 
 -- ---- outbound commands -------------------------------------------------
+--- The default flow routes context through the prompt scratch pad:
+---   PiAdd / PiSend (context)  -> insert into the pad (no link required)
+---   PiSend prompt / PiPrompt  -> send directly to pi as a turn (escape hatch)
+---   x in the pad              -> send the whole pad as a prompt (requires link)
 
---- Add a file (or current buffer) to pi's context. No turn is triggered.
+--- Add a file (or current buffer) to the prompt scratch pad as an @-ref.
 ---@param file_path string|nil
 function M.add(file_path)
 	local path = file_path
@@ -67,19 +78,12 @@ function M.add(file_path)
 		utils.warn("No file to add (buffer has no path or file unreadable).")
 		return
 	end
-	with_link(function()
-		utils.info("Adding " .. utils.display_path(path) .. " to pi context")
-		bridge.add({ path = path }, function(ok, _result, err)
-			if ok then
-				utils.debug("pi acknowledged add")
-			elseif err then
-				utils.warn("add failed: " .. err.message)
-			end
-		end)
-	end)
+	scratchpad.insert_file_ref(path)
 end
 
---- Send the current visual selection to pi.
+--- Send the current visual selection.
+--- Default ("context"): insert a selection block into the prompt scratch pad.
+--- "prompt": send the selection directly to pi as a turn (escape hatch).
 ---@param behavior? "context"|"prompt"
 function M.send(behavior)
 	local sel = selection.get_visual()
@@ -88,8 +92,9 @@ function M.send(behavior)
 		return
 	end
 	local mode = behavior or M.cfg.send_behavior
-	with_link(function()
-		if mode == "prompt" then
+	if mode == "prompt" then
+		-- escape hatch: fire a turn immediately, bypassing the pad
+		with_link(function()
 			local prompt_text = M.cfg.default_prompt:format(utils.display_path(sel.path), sel.lineStart, sel.lineEnd)
 			bridge.prompt({
 				message = prompt_text,
@@ -103,25 +108,15 @@ function M.send(behavior)
 					utils.warn("prompt failed: " .. err.message)
 				end
 			end)
-		else
-			utils.info("Sending selection from " .. utils.display_path(sel.path) .. " to pi context")
-			bridge.send({
-				path = sel.path,
-				lineStart = sel.lineStart,
-				lineEnd = sel.lineEnd,
-				text = sel.text,
-			}, function(ok, _result, err)
-				if ok then
-					utils.debug("pi acknowledged selection")
-				elseif err then
-					utils.warn("send failed: " .. err.message)
-				end
-			end)
-		end
-	end)
+		end)
+	else
+		local ft = vim.filetype.match({ filename = sel.path }) or ""
+		scratchpad.insert_selection(sel.path, sel.text, sel.lineStart, sel.lineEnd, ft)
+	end
 end
 
---- Send an arbitrary prompt to pi (triggers a turn).
+--- Send an arbitrary prompt directly to pi (triggers a turn).
+--- This is the escape hatch that bypasses the scratch pad.
 ---@param msg string
 function M.prompt(msg)
 	if not msg or msg == "" then
@@ -137,6 +132,11 @@ function M.prompt(msg)
 			end
 		end)
 	end)
+end
+
+--- Open / focus the prompt scratch pad.
+function M.scratch()
+	scratchpad.open()
 end
 
 -- ---- selection tracking ------------------------------------------------
@@ -216,16 +216,19 @@ local function create_commands()
 	vim.api.nvim_create_user_command("PiStatus", function()
 		M.status()
 	end, { desc = "Show pi.nvim link status" })
+	vim.api.nvim_create_user_command("PiScratch", function()
+		M.scratch()
+	end, { desc = "Open the pi prompt scratch pad" })
 	vim.api.nvim_create_user_command("PiAdd", function(opts)
 		M.add(opts.args ~= "" and opts.args or nil)
-	end, { nargs = "?", complete = "file", desc = "Add file/buffer to pi context" })
+	end, { nargs = "?", complete = "file", desc = "Add file/buffer to the prompt scratch pad" })
 	vim.api.nvim_create_user_command("PiSend", function(opts)
 		local behavior = opts.args and opts.args ~= "" and opts.args or nil
 		M.send(behavior)
-	end, { nargs = "?", range = true, desc = "Send visual selection to pi (context|prompt)" })
+	end, { nargs = "?", range = true, desc = "Send visual selection (context|prompt)" })
 	vim.api.nvim_create_user_command("PiPrompt", function(opts)
 		M.prompt(opts.args)
-	end, { nargs = "*", desc = "Send a prompt to pi (triggers a turn)" })
+	end, { nargs = "*", desc = "Send a prompt to pi directly (triggers a turn)" })
 end
 
 -- ---- setup -------------------------------------------------------------
