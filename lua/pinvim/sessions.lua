@@ -85,14 +85,22 @@ local function parse_meta(meta_path, sock_path)
     utils.debug("bad meta " .. meta_path .. ": " .. tostring(err))
     return nil
   end
+  -- vim.json.decode turns JSON null into vim.NIL (userdata); normalise to nil
+  -- so truthiness checks and table.concat work downstream.
+  local function norm(v)
+    if v == nil or v == vim.NIL then
+      return nil
+    end
+    return v
+  end
   return {
     pid = data.pid,
     sock_path = sock_path,
     meta_path = meta_path,
     startedAt = data.startedAt,
     cwd = data.cwd,
-    model = data.model,
-    label = data.label,
+    model = norm(data.model),
+    label = norm(data.label),
   }
 end
 
