@@ -48,6 +48,8 @@ local function float_config()
     border = "rounded",
     title = " pi prompt ",
     title_pos = "center",
+    footer = " q (hide) · x (send) · c (clear) ",
+    footer_pos = "center",
     style = "minimal",
     zindex = 20,
   }
@@ -126,7 +128,7 @@ function M._send()
   end)
 end
 
---- Apply buffer-local keymaps (x = send+clear+close, q = hide).
+--- Apply buffer-local keymaps (x = send+clear+close, q = hide, c = clear).
 function M._apply_keymaps(buf)
   local function map(lhs, fn, desc)
     vim.keymap.set("n", lhs, fn, { buffer = buf, silent = true, desc = desc })
@@ -137,6 +139,9 @@ function M._apply_keymaps(buf)
   map("q", function()
     M.close()
   end, "Hide prompt pad")
+  map("c", function()
+    M.clear()
+  end, "Clear prompt pad")
 end
 
 --- Open the pad (create buffer + float) or focus it if already open.
