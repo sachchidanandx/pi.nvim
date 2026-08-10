@@ -1,10 +1,14 @@
 ---@brief [[
---- The bridge owns the persistent full-duplex connection to a linked pi
+--- The bridge owns the persistent full-duplex connection to the embedded pi
 --- session and drives the wire protocol in both directions:
 ---
 ---   outbound (nvim -> pi): add / send / prompt / selection(notify)
 ---   inbound  (pi -> nvim): get_latest_selection / get_nvim_state /
 ---                           get_diagnostics / open_in_nvim
+---
+--- Unlike the v1 design there is no session picker: nvim spawns pi itself
+--- (terminal.lua) with PI_NVIM_SOCK set, so the socket path is known upfront
+--- and the bridge simply retries connecting until pi's extension is up.
 ---
 --- All nvim API access in inbound handlers runs inside vim.schedule because
 --- libuv read callbacks fire off the main loop.
@@ -16,38 +20,67 @@ local utils = require("pinvim.utils")
 local socket_mod = require("pinvim.socket")
 local protocol = require("pinvim.protocol")
 
+local RETRY_MS = 500
+local WARN_AFTER_ATTEMPTS = 20 -- ~10s
+
 ---@class PiBridgeState
----@field cfg PiNvimConfig
+---@field cfg PiNvimConfig|nil
+---@field sock_path string|nil
 ---@field sock PiSocket|nil
 ---@field proto PiProto|nil
----@field linked boolean
+---@field connected boolean
 ---@field handshake_done boolean
----@field queue string[]           frames waiting for handshake to flush
----@field meta PiSession|nil       the session we linked to
+---@field queue string[]            frames waiting for handshake to flush
+---@field info table|nil            handshake result { pid, cwd, model }
 ---@field latest_selection table|nil
----@field link_cb fun(ok:boolean, err?:string)|nil
+---@field running boolean           connect loop active
+---@field attempts integer
+---@field warned boolean
+---@field connect_cbs fun()[]       one-shot callbacks fired on next connect
 
 M.state = {
   cfg = nil,
+  sock_path = nil,
   sock = nil,
   proto = nil,
-  linked = false,
+  connected = false,
   handshake_done = false,
   queue = {},
-  meta = nil,
+  info = nil,
   latest_selection = nil,
-  link_cb = nil,
+  running = false,
+  attempts = 0,
+  warned = false,
+  connect_cbs = {},
 }
 
-function M.is_linked()
-  return M.state.linked and M.state.sock ~= nil
+function M.is_connected()
+  return M.state.connected and M.state.sock ~= nil
 end
 
+--- Handshake info about the embedded pi session (pid, cwd, model).
 function M.target_info()
-  if not M.state.meta then
-    return nil
+  return M.state.info
+end
+
+--- Run fn now if connected, otherwise once the bridge connects.
+---@param fn fun()
+function M.when_connected(fn)
+  if M.is_connected() then
+    fn()
+    return
   end
-  return M.state.meta
+  if #M.state.connect_cbs < 16 then
+    table.insert(M.state.connect_cbs, fn)
+  end
+end
+
+local function fire_connect()
+  local cbs = M.state.connect_cbs
+  M.state.connect_cbs = {}
+  for _, cb in ipairs(cbs) do
+    pcall(cb)
+  end
 end
 
 -- ---- inbound handlers (pi -> nvim) -------------------------------------
@@ -188,7 +221,7 @@ local function on_frame(payload)
 
   if frame.kind == "invalid" then
     utils.warn("invalid envelope; closing connection")
-    M._unlink("protocol_error", "invalid envelope")
+    M._disconnect("protocol_error", "invalid envelope")
     return
   end
 
@@ -199,7 +232,6 @@ local function on_frame(payload)
       reply_err(id, "unknown_method", "unknown method: " .. tostring(frame.method))
       return
     end
-    -- reply closure captures id
     local function reply(ok, result, e)
       if ok then
         reply_ok(id, result)
@@ -212,7 +244,6 @@ local function on_frame(payload)
   end
 
   if frame.kind == "notification" then
-    -- We don't currently expect notifications from pi in v1; log and drop.
     utils.debug("ignoring notification from pi: " .. tostring(frame.method))
     return
   end
@@ -220,25 +251,34 @@ end
 
 -- ---- connection lifecycle ----------------------------------------------
 
-local function on_eof()
-  utils.debug("socket eof")
-  M._unlink("connection_closed", "pi closed the connection")
+local try_connect
+
+local function schedule_retry()
+  if not M.state.running then
+    return
+  end
+  M.state.attempts = M.state.attempts + 1
+  if M.state.attempts == WARN_AFTER_ATTEMPTS then
+    M.state.warned = true
+    utils.warn("bridge: still waiting for pi's nvim-bridge socket…")
+  end
+  vim.defer_fn(function()
+    if M.state.running and not M.is_connected() then
+      try_connect()
+    end
+  end, RETRY_MS)
 end
 
-local function on_error(err)
-  utils.debug("socket error: " .. tostring(err))
-  M._unlink("connection_closed", tostring(err))
-end
-
---- Internal: tear down the current link and notify waiters.
+--- Internal: tear down the current connection and schedule a retry if the
+--- connect loop is still running (the pi job may have just restarted).
 ---@param code string
 ---@param message string
-function M._unlink(code, message)
-  local was_linked = M.state.linked
-  M.state.linked = false
+function M._disconnect(code, message)
+  local was_connected = M.state.connected
+  M.state.connected = false
   M.state.handshake_done = false
   M.state.queue = {}
-  M.state.meta = nil
+  M.state.info = nil
   if M.state.proto then
     M.state.proto:drop_pending(code, message)
     M.state.proto = nil
@@ -247,33 +287,34 @@ function M._unlink(code, message)
     M.state.sock:close()
     M.state.sock = nil
   end
-  if M.state.link_cb then
-    M.state.link_cb(false, message)
-    M.state.link_cb = nil
-  end
-  if was_linked then
+  if was_connected then
     vim.schedule(function()
-      utils.info("Unlinked from pi (" .. message .. ")")
+      utils.info("Disconnected from pi (" .. message .. ")")
     end)
   end
+  schedule_retry()
 end
 
---- Link to a pi session by its socket path.
----@param sock_path string
----@param meta PiSession
----@param on_done fun(ok:boolean, err?:string)
-function M.link(sock_path, meta, on_done)
-  -- tear down any existing link first
+local function on_eof()
+  utils.debug("socket eof")
+  M._disconnect("connection_closed", "pi closed the connection")
+end
+
+local function on_error(err)
+  utils.debug("socket error: " .. tostring(err))
+  M._disconnect("connection_closed", tostring(err))
+end
+
+try_connect = function()
+  if not M.state.running or M.is_connected() then
+    return
+  end
   if M.state.sock then
-    M._unlink("relink", "re-linking")
+    M.state.sock:close()
+    M.state.sock = nil
   end
 
   local cfg = M.state.cfg
-  M.state.meta = meta
-  M.state.link_cb = on_done
-  M.state.handshake_done = false
-  M.state.queue = {}
-
   local proto = protocol.new({ timeout_ms = cfg.request_timeout_ms })
   M.state.proto = proto
 
@@ -285,53 +326,80 @@ function M.link(sock_path, meta, on_done)
   })
   M.state.sock = sock
 
-  sock:connect(sock_path, function(ok, err)
+  utils.debug("bridge: connecting to " .. tostring(M.state.sock_path))
+  sock:connect(M.state.sock_path, vim.schedule_wrap(function(ok, err)
     if not ok then
-      M._unlink("connect_failed", "connect failed: " .. tostring(err))
+      utils.debug("bridge connect failed: " .. tostring(err))
+      if M.state.sock == sock then
+        M.state.sock = nil
+        M.state.proto = nil
+      end
+      schedule_retry()
       return
     end
-    -- send handshake
+    -- handshake
     local _id, json = proto:request("handshake", {
       v = 1,
       client = "nvim",
       pid = vim.fn.getpid(),
     }, function(hs_ok, result, hs_err)
       if not hs_ok then
-        M._unlink("handshake_failed", (hs_err and hs_err.message) or "handshake failed")
+        M._disconnect("handshake_failed", (hs_err and hs_err.message) or "handshake failed")
         return
       end
-      -- strict version check
       if not result or result.v ~= 1 then
-        M._unlink("version_mismatch", "pi protocol version unsupported")
+        M._disconnect("version_mismatch", "pi protocol version unsupported")
         return
       end
-      -- send register-nvim
       local _id2, json2 = proto:request("register-nvim", {
         pid = vim.fn.getpid(),
       }, function(reg_ok, _result, reg_err)
+        if not reg_ok then
+          M._disconnect("register_failed", (reg_err and reg_err.message) or "register-nvim failed")
+          return
+        end
         M.state.handshake_done = true
-        M.state.linked = true
-        -- flush queued frames
+        M.state.connected = true
+        M.state.attempts = 0
+        M.state.warned = false
+        M.state.info = result
         for _, frame in ipairs(M.state.queue) do
           send_frame(frame)
         end
         M.state.queue = {}
-        if reg_ok then
-          M.state.link_cb = nil
-          on_done(true)
-        else
-          M._unlink("register_failed", (reg_err and reg_err.message) or "register-nvim failed")
-        end
+        utils.info(
+          "Connected to pi (pid "
+            .. tostring(result.pid or "?")
+            .. " · "
+            .. utils.display_path(result.cwd or "")
+            .. ")"
+        )
+        fire_connect()
       end)
       send_frame(json2)
     end)
     send_frame(json)
-  end)
+  end))
 end
 
---- Unlink explicitly (user :PiStop / VimLeavePre).
-function M.unlink()
-  M._unlink("unlinked", "stopped")
+--- Start the connect loop to the embedded pi session's socket.
+--- Called when the terminal spawns pi; retries until the extension listens.
+---@param sock_path string
+function M.start(sock_path)
+  M.state.sock_path = sock_path
+  if M.state.running and M.is_connected() then
+    return
+  end
+  M.state.running = true
+  M.state.attempts = 0
+  M.state.warned = false
+  try_connect()
+end
+
+--- Stop the connect loop and close the connection (job stopped / shutdown).
+function M.stop()
+  M.state.running = false
+  M._disconnect("stopped", "bridge stopped")
 end
 
 -- ---- outbound queueing helper ------------------------------------------
@@ -352,7 +420,7 @@ end
 local function request(method, params, cb)
   if not M.state.proto or not M.state.sock then
     if cb then
-      cb(false, nil, { code = "not_linked", message = "Not linked to a pi session." })
+      cb(false, nil, { code = "not_connected", message = "pi bridge is not connected yet." })
     end
     return false
   end

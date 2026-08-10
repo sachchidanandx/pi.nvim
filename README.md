@@ -1,207 +1,200 @@
 # pi.nvim
 
-Neovim integration for the [pi](https://pi.dev) coding agent — a direct
-replacement for the [claudecode.nvim](https://github.com/coder/claudecode.nvim)
-workflow you already love.
+Neovim integration for the [pi](https://pi.dev) coding agent — **embedded
+edition**. Every Neovim instance spawns and owns **one pi session** (1:1)
+running as a real terminal job inside Neovim. No tmux pane juggling, no
+session picker, no context switching.
 
-> Run **pi in one tmux pane** and **Neovim in another**. `pi.nvim` links them
-> over a **Unix domain socket** so you can push files, buffers, and visual
-> selections straight into pi's context **without leaving Neovim or using pi's
-> `@` fuzzy finder.**
+> The terminal shows the **genuine pi TUI** — pi.nvim never emulates or
+> re-implements pi's interface. A private Unix socket carries context from
+> Neovim straight into pi's own editor.
 
 ```
- ┌─────────────────┐    Unix domain socket     ┌─────────────────┐
- │     Neovim      │ ─────────────────────────► │       pi        │
- │  (pi.nvim)      │   add / send / prompt      │ (nvim-bridge    │
- │                 │ ◄─────────────────────────  │   extension)    │
- │                 │   agent tools query nvim   │                 │
- └─────────────────┘  (single full-duplex conn) └─────────────────┘
+ ┌──────────────────────── Neovim ────────────────────────┐
+ │  ┌────────────── pi terminal (float/split) ──────────┐ │
+ │  │  pi --extension nvim-bridge.ts                    │ │
+ │  │     ▲                                             │ │
+ │  │     │ PI_NVIM_SOCK (private unix socket)          │ │
+ │  └─────┼─────────────────────────────────────────────┘ │
+ │   pinvim.bridge: add / send / prompt ─► pi's editor    │
+ │                  ◄── agent tools (selection, state,    │
+ │                       diagnostics, open_in_nvim)       │
+ └──────────────────────────────────────────────────────────┘
 ```
 
-## How it works
+## Workflow
 
-1. **`pi`** runs in its own tmux pane with the `nvim-bridge` extension loaded.
-   The extension listens on a Unix domain socket at
-   `~/.pi/agent/nvim-bridge/<pid>.sock` and writes a sidecar
-   `<pid>.sock.meta` JSON file (`{ pid, startedAt, cwd, model, label }`).
-2. **Neovim** runs in another pane with `pi.nvim`. Press **`<leader>al`**
-   (`:PiLink`) to list all running pi sessions and pick one. nvim connects to
-   that socket and runs a short handshake; the single connection then carries
-   traffic in **both** directions.
-3. You compose a prompt in the **prompt scratch pad** (`<leader>.`, a floating
-   markdown buffer). `<leader>ab` inserts the current buffer as an `@ref`;
-   `<leader>as` (visual mode) inserts the selection as a fenced code block.
-   Press **`x`** in the pad to send the whole buffer to pi as a prompt
-   (triggers a turn) and clear it; press **`q`** to hide the pad without
-   losing its contents.
+1. **`<leader>as`** on a visual selection — the pi terminal pops up (float,
+   or your configured split) with `@file:lines` + a fenced block prefilled
+   in pi's editor. In normal mode it sends the current buffer; from the
+   snacks explorer it sends the file under the cursor.
+2. Finish typing your prompt in **real pi**, hit enter.
+3. **`<C-/>`** hides the pi terminal. **`<leader>ac`** brings it back.
+4. **`<leader>ac`** resumes the last session (`pi --continue`) when pi isn't
+   running yet; **`<leader>an`** starts a fresh session.
 
-This mirrors claudecode.nvim's "external terminal" workflow but uses a single
-lightweight socket instead of two HTTP servers + lock files + bearer tokens.
+The suggested `<C-/>` flow (see your `config/keymaps.lua` recipe below):
+
+```
+<leader>ac → open pi          <C-/> → hide pi
+<C-/>     → open regular floating terminal
+<C-/>     → hide it           <leader>ac → bring pi back
+```
 
 ## Requirements
 
 - [pi](https://pi.dev) `>= 0.80` (`npm i -g @earendil-works/pi-coding-agent`)
 - Neovim `>= 0.10` (uses `vim.uv`, `vim.system`, `vim.json`)
 - **macOS or Linux** (Unix domain sockets; Windows is not supported)
-- No `curl` needed — communication is over a socket.
+- No extension install needed — the plugin spawns pi with the bundled
+  `pi-extension/nvim-bridge.ts` via `--extension`.
 
-## Setup
-
-### 1. Install the pi extension
-
-Symlink (or copy) the extension into pi's extensions directory so pi
-auto-discovers it:
-
-```bash
-mkdir -p ~/.pi/agent/extensions
-ln -sfn /path/to/pi.nvim/pi-extension/nvim-bridge.ts \
-        ~/.pi/agent/extensions/nvim-bridge.ts
-```
-
-Verify it loads:
-
-```bash
-pi --mode rpc --no-session --verbose   # then Ctrl+C
-# you should see: {"method":"setStatus","statusKey":"nvim-bridge","statusText":"nvim-bridge pid=..."}
-ls ~/.pi/agent/nvim-bridge/
-# <pid>.sock  <pid>.sock.meta
-```
-
-### 2. Install the Neovim plugin
-
-With your plugin manager (lazy.nvim example, see [`dev-config.lua`](dev-config.lua)):
+## Setup (lazy.nvim)
 
 ```lua
 return {
   "sachchidanandx/pi.nvim",
+  cmd = { "PiToggle", "PiResume", "PiNew", "PiRestart", "PiAdd", "PiSend", "PiPrompt", "PiStatus" },
   opts = {
-    send_behavior = "context",  -- "context" (no turn) or "prompt" (triggers a turn)
-    selection = { track = false, debounce_ms = 150 },
+    position = "float", -- "float" | "left" | "right" | "bottom"
   },
   keys = {
     { "<leader>a", "", desc = "+ai", mode = { "n", "v" } },
-    { "<leader>al", "<cmd>PiLink<cr>", desc = "Link to a pi session" },
-    { "<leader>.",  "<cmd>PiScratch<cr>", desc = "pi prompt pad" },
-    { "<leader>ac", "<cmd>PiStatus<cr>", desc = "pi Status" },
-    { "<leader>ab", "<cmd>PiAdd %<cr>", desc = "Add current buffer to prompt pad" },
-    { "<leader>as", "<cmd>PiSend<cr>", mode = "v", desc = "Send selection to prompt pad" },
-    { "<leader>ap", "<cmd>PiPrompt<cr>", mode = "v", desc = "Prompt pi with selection (immediate)" },
+    { "<leader>ac", "<cmd>PiResume<cr>", desc = "pi: resume last session" },
+    { "<leader>an", "<cmd>PiNew<cr>", desc = "pi: new session" },
+    { "<leader>as", function() require("pinvim").send() end, mode = { "n", "v" }, desc = "pi: send selection / buffer" },
+    { "<leader>ao", "<cmd>PiToggle<cr>", desc = "pi: toggle terminal" },
+    { "<leader>ap", "<cmd>PiSend!<cr>", mode = "v", desc = "pi: prompt with selection (immediate turn)" },
+    -- send the file under the cursor in a snacks.explorer picker
+    {
+      "<leader>as",
+      function()
+        if not Snacks then return end
+        local p = Snacks.picker.get({ source = "explorer" })[1]
+        local item = p and p.list:current()
+        if item and item.file then require("pinvim").add(item.file) end
+      end,
+      desc = "pi: send file",
+      ft = "snacks_picker_list",
+    },
   },
 }
 ```
 
-### 3. Use it
+See [`dev-config.lua`](dev-config.lua) for a full annotated example.
 
-1. Start `pi` in a tmux pane (any project).
-2. Open Neovim in another pane.
-3. Press **`<leader>al`** and pick the pi session to link to.
-4. `<leader>ab` inserts the current buffer into the prompt pad; `<leader>as`
-   inserts a selection. Open the pad with **`<leader>.`**, then press **`x`**
-   to fire the prompt to pi.
-5. Switch to pi and type your question — the context is already there.
+### `<C-/>` recipe (LazyVim `config/keymaps.lua`)
+
+Hide the pi terminal if visible, otherwise toggle a regular floating
+terminal:
+
+```lua
+local function hide_visible_floating_terminal()
+  local ok, pinvim = pcall(require, "pinvim")
+  if ok and pinvim.is_visible() then
+    pinvim.hide()
+    return true
+  end
+  for _, term in ipairs(Snacks.terminal.list()) do
+    if term:is_floating() then
+      term:hide()
+      return true
+    end
+  end
+  return false
+end
+
+vim.keymap.set({ "n", "t" }, "<c-/>", function()
+  if not hide_visible_floating_terminal() then
+    Snacks.terminal(nil, {
+      cwd = LazyVim.root(),
+      win = { position = "float", border = "rounded", backdrop = false },
+    })
+  end
+end, { desc = "Terminal (Float Toggle)" })
+```
 
 ## Commands
 
-| Command          | Description                                                              |
-| ---------------- | ------------------------------------------------------------------------ |
-| `PiLink`         | Pick a running pi session and link to it (the entry point)               |
-| `PiScratch`      | Open / focus the prompt scratch pad                                      |
-| `PiStop`         | Unlink from pi                                                           |
-| `PiStatus`       | Show link status                                                         |
-| `PiAdd [file]`   | Insert a file/buffer `@ref` into the prompt scratch pad                  |
-| `PiSend`         | (Visual) Insert the selection into the pad. Arg `prompt` fires a turn now |
-| `PiPrompt`       | Send a message directly to pi (triggers a turn; bypasses the pad)        |
+| Command       | Description                                                        |
+| ------------- | ------------------------------------------------------------------ |
+| `PiToggle`    | Toggle the pi terminal (spawns a new session on first use)         |
+| `PiResume`    | Bring pi up, spawning with `--continue` if it's not running        |
+| `PiNew`       | Start a brand-new pi session (restarts the job if running)         |
+| `PiRestart`   | Restart the embedded pi process (same new/continue mode)           |
+| `PiStatus`    | Show terminal + bridge status                                      |
+| `PiAdd [file]`| Add a file to pi's editor as an `@ref` and reveal the terminal     |
+| `PiSend[!]`   | Visual: send the selection (bang fires a turn). Normal: send buffer |
+| `PiPrompt`    | Send a message directly to pi (triggers a turn)                    |
 
 ## Configuration
 
-| Key                     | Default                                                         | Description                                         |
-| ----------------------- | --------------------------------------------------------------- | --------------------------------------------------- |
-| `send_behavior`         | `"context"`                                                     | `PiSend` behavior: `context` (no turn) or `prompt`  |
-| `socket_dir`            | `~/.pi/agent/nvim-bridge` or `$PI_CODING_AGENT_DIR/nvim-bridge` | Directory holding pi `*.sock` + `*.sock.meta`       |
-| `request_timeout_ms`    | `10000`                                                         | Timeout for a request awaiting a reply              |
-| `max_payload_bytes`     | `8388608` (8 MiB)                                               | Max frame payload size                              |
-| `selection.track`       | `false`                                                         | Push live cursor/selection changes to pi            |
-| `selection.debounce_ms` | `150`                                                           | Debounce for selection tracking                     |
-| `default_prompt`        | see config                                                      | Wrapping text used when `send_behavior = "prompt"`  |
-| `log_level`             | `"info"`                                                        | `debug`/`info`/`warn`/`error`                       |
+| Key                 | Default                                  | Description                                       |
+| ------------------- | ---------------------------------------- | ------------------------------------------------- |
+| `cmd`               | `"pi"`                                   | pi executable                                     |
+| `pi_args`           | `{}`                                     | extra args appended to the pi command             |
+| `cwd`               | LazyVim root / `getcwd()`                | working directory for pi (function)               |
+| `position`          | `"float"`                                | `float` / `left` / `right` / `bottom`             |
+| `float`             | `{ width=.85, height=.85, border=… }`    | float geometry (fractions of the editor)          |
+| `split_size`        | `0.35`                                   | split width/height fraction for non-float layouts |
+| `auto_start`        | `false`                                  | spawn pi (hidden) at `setup()`                    |
+| `focus_on_send`     | `true`                                   | enter the pi terminal after sending context       |
+| `start_in_insert`   | `true`                                   | terminal-insert mode when focusing pi             |
+| `kill_on_exit`      | `true`                                   | stop the pi job on `VimLeavePre`                  |
+| `request_timeout_ms`| `10000`                                  | timeout for a request awaiting a reply            |
+| `max_payload_bytes` | `8388608` (8 MiB)                        | max frame payload size                            |
+| `selection.track`   | `false`                                  | push live cursor/selection changes to pi          |
+| `selection.debounce_ms` | `150`                                | debounce for selection tracking                   |
+| `log_level`         | `"info"`                                 | `debug`/`info`/`warn`/`error`                     |
 
-> The old `auto_select`, `auto_start_server`, `server.*`, and `lock_dir` keys
-> are removed by the socket transport. Passing them logs a warning. `lock_dir`
-> is silently migrated to `socket_dir`.
+> The v1 keys `send_behavior`, `default_prompt`, `socket_dir`, `lock_dir`,
+> `auto_select`, `auto_start_server`, `server.*` are removed; passing them
+> logs a warning.
 
 ## Agent tools (pi side)
 
-The extension registers these tools so the LLM can reach into Neovim over the
-**same socket**:
+The bundled extension registers these tools so the LLM can reach into
+Neovim over the same socket:
 
-- **`get_latest_selection`** — the most recent selection the user made in nvim.
+- **`get_latest_selection`** — the most recent selection you made in nvim.
 - **`get_nvim_state`** — cwd, active buffer, and all open buffers.
 - **`get_diagnostics`** — LSP diagnostics currently shown in nvim.
 - **`open_in_nvim`** — open a file in nvim at an optional line/column.
 
-These require a linked Neovim (`:PiLink`).
+## How the connection works
 
-## Multiple pi sessions
-
-If you run several pi instances (e.g. different projects), each writes its own
-`<pid>.sock` + `<pid>.sock.meta`. Use **`:PiLink` (`<leader>al`)** to list and
-pick which one Neovim links to. Stale socket/meta files from crashed sessions
-are cleaned up lazily when the picker opens.
-
-## Security
-
-- Sockets bind to the filesystem only (`AF_UNIX`); no network exposure.
-- The socket directory is `0700`; only the same OS user can reach the socket
-  path. Peer-credential checks (`SO_PEERCRED` / `LOCAL_PEERCRED`) are applied
-  best-effort where available.
-- No bearer tokens — the socket directory permissions are the auth gate.
+- pi is spawned with `PI_NVIM_SOCK=<stdpath(state)>/pinvim/nvim-<pid>.sock`;
+  the extension listens there instead of writing discovery files.
+- The bridge retries connecting every 500 ms until pi's extension is up, so
+  context sent while pi is still booting is delivered as soon as it's ready
+  (pi's editor accumulates it).
+- Wire protocol is unchanged from v1: length-prefixed JSON envelopes with
+  id correlation. See [`docs/socket-transport-design.md`](docs/socket-transport-design.md).
+- The v1 "external tmux pane" workflow still works: run pi manually with
+  the extension and it falls back to `<pid>.sock` + `.meta` discovery —
+  but pi.nvim v2 itself no longer links to external sessions.
 
 ## Project layout
 
 ```
 pi.nvim/
 ├── lua/pinvim/
-│   ├── init.lua        # setup, commands, keymaps, selection tracking
+│   ├── init.lua        # setup, commands, public API (toggle/resume/new/send)
 │   ├── config.lua      # defaults + apply()
-│   ├── sessions.lua    # discover *.sock + *.sock.meta, picker
+│   ├── terminal.lua    # termopen(pi) + float/split window management
+│   ├── bridge.lua      # socket auto-connect/retry + both-direction dispatch
 │   ├── socket.lua      # vim.uv pipe: length-prefixed framing
 │   ├── protocol.lua    # envelope encode/decode, id correlation, timeouts
-│   ├── bridge.lua      # persistent connection + both-direction dispatch
-│   ├── scratchpad.lua  # the floating prompt composer (x sends, q hides)
 │   ├── selection.lua   # visual selection extraction
-│   └── utils.lua       # logging, json, paths, big-endian framing helpers
+│   └── utils.lua       # logging, json, paths, framing helpers
 ├── plugin/pinvim.lua   # lazy-load guard
 ├── pi-extension/
-│   └── nvim-bridge.ts  # the pi extension (socket server + tools + meta file)
+│   └── nvim-bridge.ts  # the pi extension (socket server + tools)
 ├── docs/
-│   └── socket-transport-design.md   # full design doc
+│   ├── embedded-design.md           # v2 design notes
+│   └── socket-transport-design.md   # wire protocol spec
 └── dev-config.lua      # example lazy.nvim config
 ```
-
-## Wire protocol (summary)
-
-Length-prefixed frames: `[4-byte big-endian length][UTF-8 JSON]`. Envelopes:
-
-```
-{"id":1,"method":"add","params":{...}}          request
-{"method":"selection","params":{...}}           notification (no reply)
-{"id":1,"ok":true,"result":{...}}               success reply
-{"id":1,"ok":false,"error":{"code":"...","message":"..."}}   error reply
-```
-
-Version is negotiated once at handshake (strict; mismatch closes the
-connection). See [`docs/socket-transport-design.md`](docs/socket-transport-design.md)
-for the full specification.
-
-## Differences from claudecode.nvim
-
-| claudecode.nvim                        | pi.nvim                                             |
-| -------------------------------------- | --------------------------------------------------- |
-| WebSocket server + Claude lock file    | Unix domain socket + `*.sock`/`*.sock.meta` files   |
-| Claude's WebSocket MCP variant         | Plain length-prefixed JSON over one full-duplex socket |
-| `at_mentioned` / `selection_changed`   | `add` / `send` / `selection` messages               |
-| Diff accept/deny (`openDiff` blocking) | Use pi's native review; `open_in_nvim` to jump      |
-| `terminal.provider = "none"`           | No terminal provider — you run pi yourself          |
 
 ## License
 

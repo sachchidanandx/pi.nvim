@@ -1,10 +1,20 @@
 return {
   {
     "sachchidanandx/pi.nvim",
-    cmd = { "PiLink", "PiAdd", "PiSend", "PiPrompt", "PiStatus", "PiStop" },
+    -- for local development:
+    -- dir = "~/sachchidanandx/pi.nvim",
+    -- dev = true,
+    cmd = {
+      "PiToggle", "PiResume", "PiNew", "PiRestart",
+      "PiAdd", "PiSend", "PiPrompt", "PiStatus",
+    },
     opts = {
-      -- You run pi in a separate tmux pane; nvim links to it over a Unix socket.
-      send_behavior = "context", -- "context" (no turn) or "prompt" (triggers a turn)
+      -- Each nvim instance owns one embedded pi session (1:1).
+      position = "float", -- "float" | "left" | "right" | "bottom"
+      -- float = { width = 0.85, height = 0.85, border = "rounded", title = " pi " },
+      -- split_size = 0.35,
+      -- pi_args = {},
+      focus_on_send = true, -- enter the pi terminal after sending context
       selection = {
         track = false, -- set true to push live cursor/selection to pi
         debounce_ms = 150,
@@ -12,12 +22,19 @@ return {
     },
     keys = {
       { "<leader>a", "", desc = "+ai", mode = { "n", "v" } },
-      { "<leader>al", "<cmd>PiLink<cr>", desc = "Link to a pi session" },
-      { "<leader>ac", "<cmd>PiStatus<cr>", desc = "pi Status" },
-      { "<leader>ab", "<cmd>PiAdd %<cr>", desc = "Add current buffer to pi" },
-      { "<leader>as", "<cmd>PiSend<cr>", mode = "v", desc = "Send selection to pi" },
-      { "<leader>ap", "<cmd>PiPrompt<cr>", mode = "v", desc = "Prompt pi with selection" },
-      -- Add the file under the cursor in a snacks.explorer picker
+      { "<leader>ac", "<cmd>PiResume<cr>", desc = "pi: resume last session" },
+      { "<leader>an", "<cmd>PiNew<cr>", desc = "pi: new session" },
+      {
+        "<leader>as",
+        function()
+          require("pinvim").send()
+        end,
+        mode = { "n", "v" },
+        desc = "pi: send selection / buffer",
+      },
+      { "<leader>ao", "<cmd>PiToggle<cr>", desc = "pi: toggle terminal" },
+      { "<leader>ap", "<cmd>PiSend!<cr>", mode = "v", desc = "pi: prompt with selection (immediate turn)" },
+      -- Send the file under the cursor in a snacks.explorer picker
       {
         "<leader>as",
         function()
@@ -27,10 +44,10 @@ return {
           local pickers = Snacks.picker.get({ source = "explorer" })
           local item = pickers[1] and pickers[1].list:current()
           if item and item.file then
-            vim.cmd("PiAdd " .. vim.fn.fnameescape(item.file))
+            require("pinvim").add(item.file)
           end
         end,
-        desc = "Add file to pi",
+        desc = "pi: send file",
         ft = "snacks_picker_list",
       },
     },

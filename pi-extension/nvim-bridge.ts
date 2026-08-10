@@ -21,6 +21,10 @@
  * Discovery artifacts in $PI_CODING_AGENT_DIR/nvim-bridge/:
  *   <pid>.sock        AF_UNIX listening socket
  *   <pid>.sock.meta   JSON { pid, startedAt, cwd, model, label }
+ *
+ * Embedded mode: when PI_NVIM_SOCK is set (pi spawned by pi.nvim v2), the
+ * extension listens on that exact socket path instead and skips the meta
+ * file — the spawning nvim instance already knows where to connect.
  */
 import type {
   ExtensionAPI,
@@ -40,7 +44,7 @@ import {
   existsSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const PROTOCOL_V = 1;
 const MAX_PAYLOAD = 8 * 1024 * 1024; // 8 MiB
@@ -62,7 +66,7 @@ interface Peer {
 interface BridgeState {
   server: Server | null;
   sockPath: string | null;
-  metaPath: string | null;
+  metaPath: string | null; // null in embedded mode (PI_NVIM_SOCK set)
   ctx: ExtensionContext | null;
   peer: Peer | null;
   latestSelection: SelectionState | null;
@@ -109,7 +113,7 @@ function removeArtifacts(): void {
       /* ignore */
     }
   }
-  if (state.metaPath && existsSync(state.metaPath)) {
+  if (state.metaPath && state.metaPath !== null && existsSync(state.metaPath)) {
     try {
       unlinkSync(state.metaPath);
     } catch {
@@ -501,15 +505,23 @@ export default function (pi: ExtensionAPI) {
     state.ctx = ctx;
     state.cwd = ctx.cwd || process.cwd();
 
-    const dir = lockDir();
-    mkdirSync(dir, { recursive: true });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      /* ignore */
+    const embeddedSock = process.env.PI_NVIM_SOCK;
+    if (embeddedSock) {
+      // embedded mode: pi.nvim spawned us and told us where to listen
+      state.sockPath = embeddedSock;
+      state.metaPath = null;
+      mkdirSync(dirname(embeddedSock), { recursive: true });
+    } else {
+      const dir = lockDir();
+      mkdirSync(dir, { recursive: true });
+      try {
+        chmodSync(dir, 0o700);
+      } catch {
+        /* ignore */
+      }
+      state.sockPath = join(dir, `${process.pid}.sock`);
+      state.metaPath = join(dir, `${process.pid}.sock.meta`);
     }
-    state.sockPath = join(dir, `${process.pid}.sock`);
-    state.metaPath = join(dir, `${process.pid}.sock.meta`);
 
     // remove any stale socket file from a previous crashed run with same pid
     try {
@@ -524,7 +536,9 @@ export default function (pi: ExtensionAPI) {
     });
     server.listen(state.sockPath, () => {
       try {
-        writeMetaFile(state.metaPath!);
+        if (state.metaPath) {
+          writeMetaFile(state.metaPath);
+        }
         ctx.ui.setStatus?.("nvim-bridge", `nvim-bridge pid=${process.pid}`);
       } catch (err) {
         ctx.ui.notify(`nvim-bridge meta file failed: ${String(err)}`, "error");

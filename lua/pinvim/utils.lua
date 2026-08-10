@@ -75,14 +75,17 @@ function M.be32_decode(s)
     + s:byte(4)
 end
 
---- Resolve the socket directory (default ~/.pi/agent/nvim-bridge).
+--- Project root for spawning pi: LazyVim root when available, else cwd.
 ---@return string
-function M.default_socket_dir()
-  local dir = os.getenv("PI_CODING_AGENT_DIR")
-  if dir == nil or dir == "" then
-    dir = vim.fn.expand("~/.pi/agent")
+function M.root_dir()
+  local ok, lv = pcall(require, "lazyvim.util")
+  if ok and lv and lv.root then
+    local root = type(lv.root) == "function" and lv.root() or (lv.root.get and lv.root.get())
+    if type(root) == "string" and root ~= "" then
+      return root
+    end
   end
-  return dir .. "/nvim-bridge"
+  return vim.fn.getcwd()
 end
 
 --- Make a relative path from cwd when possible (nicer for prompt text).
