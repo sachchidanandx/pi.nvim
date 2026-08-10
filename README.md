@@ -56,7 +56,7 @@ return {
   "sachchidanandx/pi.nvim",
   cmd = { "PiToggle", "PiResume", "PiNew", "PiRestart", "PiAdd", "PiSend", "PiPrompt", "PiStatus" },
   opts = {
-    position = "float", -- "float" | "left" | "right" | "bottom"
+    position = "float", -- "float" | "left" | "right" | "bottom" | "buffer"
   },
   keys = {
     { "<leader>a", "", desc = "+ai", mode = { "n", "v" } },
@@ -134,7 +134,7 @@ end, { desc = "Terminal (Float Toggle)" })
 | `cmd`               | `"pi"`                                   | pi executable                                     |
 | `pi_args`           | `{}`                                     | extra args appended to the pi command             |
 | `cwd`               | LazyVim root / `getcwd()`                | working directory for pi (function)               |
-| `position`          | `"float"`                                | `float` / `left` / `right` / `bottom`             |
+| `position`          | `"float"`                                | `float` / `left` / `right` / `bottom` / `buffer`  |
 | `float`             | `{ width=.85, height=.85, border=… }`    | float geometry (fractions of the editor)          |
 | `split_size`        | `0.35`                                   | split width/height fraction for non-float layouts |
 | `auto_start`        | `false`                                  | spawn pi (hidden) at `setup()`                    |
@@ -160,6 +160,15 @@ Neovim over the same socket:
 - **`get_nvim_state`** — cwd, active buffer, and all open buffers.
 - **`get_diagnostics`** — LSP diagnostics currently shown in nvim.
 - **`open_in_nvim`** — open a file in nvim at an optional line/column.
+
+### `position = "buffer"`
+
+pi takes over a full window like any other file buffer — switch to and
+away from it with your normal buffer navigation (`<S-h>`/`<S-l>`,
+`<leader>bb`, …). `<leader>ac` / `<leader>as` jump you into the pi buffer;
+`<C-/>` (or `:hide`-style `require("pinvim").hide()`) switches the window
+back to the alternate buffer. Splits and floats work as usual — the pi
+buffer behaves exactly like a file buffer.
 
 ## How the connection works
 

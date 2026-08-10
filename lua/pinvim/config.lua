@@ -8,7 +8,7 @@ local M = {}
 ---@field cmd? string                       pi executable (default "pi")
 ---@field pi_args? string[]                 extra args appended to the pi command
 ---@field cwd? fun():string                 working directory for pi (default: LazyVim root or getcwd)
----@field position? "float"|"left"|"right"|"bottom"  where the pi terminal opens
+---@field position? "float"|"left"|"right"|"bottom"|"buffer"  where the pi terminal opens
 ---@field float? PiNvimFloatConfig
 ---@field split_size? number                width (left/right) or height (bottom) as a fraction of the editor
 ---@field auto_start? boolean               spawn pi (hidden) at setup()

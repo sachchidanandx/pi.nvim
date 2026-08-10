@@ -10,7 +10,7 @@ return {
     },
     opts = {
       -- Each nvim instance owns one embedded pi session (1:1).
-      position = "float", -- "float" | "left" | "right" | "bottom"
+      position = "float", -- "float" | "left" | "right" | "bottom" | "buffer"
       -- float = { width = 0.85, height = 0.85, border = "rounded", title = " pi " },
       -- split_size = 0.35,
       -- pi_args = {},

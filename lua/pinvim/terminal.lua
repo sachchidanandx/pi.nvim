@@ -3,7 +3,8 @@
 ---
 --- pi runs as a real terminal job (vim.fn.termopen) — the genuine pi TUI,
 --- no emulation. The terminal buffer is shown in a configurable window
---- position: "float" (default), "left", "right" or "bottom". Hiding the
+--- position: "float" (default), "left", "right", "bottom" or "buffer"
+--- (pi takes over a full window like any other file buffer). Hiding the
 --- window keeps the job (and the pi session) alive.
 ---
 --- Spawn command:
@@ -92,6 +93,9 @@ local function win_valid()
 end
 
 function M.is_visible()
+  if M.state.cfg and M.state.cfg.position == "buffer" then
+    return buf_valid() and vim.fn.bufwinid(M.state.buf) ~= -1
+  end
   return win_valid()
 end
 
@@ -152,6 +156,23 @@ end
 
 --- Hide the pi terminal window; the buffer and job stay alive.
 function M.hide()
+  if M.state.cfg and M.state.cfg.position == "buffer" then
+    -- full-buffer mode: switch every window showing the pi buffer away
+    if buf_valid() then
+      for _, w in ipairs(vim.fn.win_findbuf(M.state.buf)) do
+        vim.api.nvim_win_call(w, function()
+          local alt = vim.fn.bufnr("#")
+          if alt > 0 and alt ~= M.state.buf and vim.api.nvim_buf_is_loaded(alt) then
+            vim.cmd("buffer #")
+          else
+            vim.cmd("enew")
+          end
+        end)
+      end
+    end
+    M.state.win = nil
+    return
+  end
   if win_valid() then
     vim.api.nvim_win_close(M.state.win, false)
   end
@@ -199,9 +220,16 @@ function M.spawn(opts)
   M.state.buf = buf
 
   -- the window must exist for the terminal to size itself correctly
-  local enter = true
   local prev = vim.api.nvim_get_current_win()
-  local win = open_win(buf, enter)
+  local prev_buf = vim.api.nvim_get_current_buf()
+  local win
+  if cfg.position == "buffer" then
+    -- full-buffer mode: take over the current window
+    vim.api.nvim_set_current_buf(buf)
+    win = vim.api.nvim_get_current_win()
+  else
+    win = open_win(buf, true)
+  end
   M.state.win = win
 
   local cwd = (cfg.cwd and cfg.cwd()) or utils.root_dir()
@@ -245,7 +273,14 @@ function M.spawn(opts)
   end
 
   if opts.focus == false then
-    vim.api.nvim_set_current_win(prev)
+    -- restore whatever the user was looking at
+    if cfg.position == "buffer" then
+      if vim.api.nvim_get_current_buf() == buf and vim.api.nvim_buf_is_valid(prev_buf) then
+        vim.api.nvim_set_current_buf(prev_buf)
+      end
+    elseif vim.api.nvim_win_is_valid(prev) then
+      vim.api.nvim_set_current_win(prev)
+    end
   elseif cfg.start_in_insert ~= false then
     vim.cmd("startinsert")
   end
@@ -279,7 +314,12 @@ function M.show(opts)
     M.spawn({ continue = opts.continue == true, focus = opts.focus })
     return
   end
-  if not win_valid() then
+  if M.state.cfg.position == "buffer" then
+    -- full-buffer mode: nothing to "open"; jump to the buffer when focusing
+    if opts.focus and vim.api.nvim_get_current_buf() ~= M.state.buf then
+      vim.api.nvim_set_current_buf(M.state.buf)
+    end
+  elseif not win_valid() then
     M.state.win = open_win(M.state.buf, opts.focus == true)
   elseif opts.focus then
     vim.api.nvim_set_current_win(M.state.win)

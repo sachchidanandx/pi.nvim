@@ -41,6 +41,11 @@ One terminal buffer per nvim instance, displayed at the configured
 - `left` / `right`: `topleft`/`botright vsplit` sized to
   `columns * split_size`.
 - `bottom`: `botright split` sized to `lines * split_size`.
+- `buffer`: pi takes over the current window like any other file buffer.
+  "Hide" switches each window showing the pi buffer to its alternate
+  buffer (or a new empty one); "show"/focus jumps the current window to
+  the pi buffer. Visibility is tracked via `bufwinid()` since the user
+  navigates buffers freely.
 
 Hiding closes only the window; the buffer (`bufhidden=hide`) and job stay
 alive. `on_exit` marks the session dead — the next toggle respawns pi with
